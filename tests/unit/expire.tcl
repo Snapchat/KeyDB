@@ -426,6 +426,17 @@ start_server {tags {"expire"}} {
         assert {$ttl <= 100 && $ttl > 80}
     }
 
+    test {SET - KEEPTTL on a logically expired key keeps the new value} {
+        r flushall
+        r debug set-active-expire 0
+        r set foo old PXAT 1
+        assert_equal OK [r set foo new KEEPTTL]
+        assert_equal new [r get foo]
+        assert_equal 1 [r exists foo]
+        assert_equal -1 [r ttl foo]
+        r debug set-active-expire 1
+    }
+
     test {Roundtrip for subkey expires works} {
         r flushall
         r sadd testkey foo bar baz

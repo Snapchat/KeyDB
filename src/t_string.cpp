@@ -112,6 +112,11 @@ void setGenericCommand(client *c, int flags, robj *key, robj *val, robj *expire,
         if (getGenericCommand(c) == C_ERR) return;
     }
 
+    /* KEEPTTL carries the existing expire over to the new value. If the key is
+     * already logically expired but not reclaimed yet, drop it first, otherwise the
+     * dead expire is moved onto the new value and the write is lost on the next read. */
+    if (flags & OBJ_KEEPTTL) expireIfNeeded(c->db, key);
+
     genericSetKey(c,c->db,key, val,flags & OBJ_KEEPTTL,1);
     g_pserver->dirty++;
     notifyKeyspaceEvent(NOTIFY_STRING,"set",key,c->db->id);

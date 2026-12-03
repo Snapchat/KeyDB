@@ -637,6 +637,12 @@ void decrbyCommand(client *c) {
     long long incr;
 
     if (getLongLongFromObjectOrReply(c, c->argv[2], &incr, NULL) != C_OK) return;
+    /* -LLONG_MIN does not fit in a long long and wraps back to LLONG_MIN, which
+     * would let the overflow check in incrDecrCommand() pass and store a wrong value. */
+    if (incr == LLONG_MIN) {
+        addReplyError(c, "decrement would overflow");
+        return;
+    }
     incrDecrCommand(c,-incr);
 }
 

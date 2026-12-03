@@ -54,6 +54,16 @@ start_server {tags {"incr"}} {
         r decrby novar 17179869185
     } {-1}
 
+    test {DECRBY against LLONG_MIN fails instead of wrapping} {
+        r set novar 5
+        assert_error {*decrement would overflow*} {r decrby novar -9223372036854775808}
+        # the stored value must be left untouched
+        assert_equal 5 [r get novar]
+        r set novar -5
+        assert_error {*decrement would overflow*} {r decrby novar -9223372036854775808}
+        assert_equal -5 [r get novar]
+    }
+
     test {INCR uses shared objects in the 0-9999 range} {
         r set foo -1
         r incr foo

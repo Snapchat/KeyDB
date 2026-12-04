@@ -308,6 +308,10 @@ system reboots.
 You'll be able to stop and start KeyDB using the script named
 `/etc/init.d/keydb_<portnumber>`, for instance `/etc/init.d/keydb_6379`.
 
+You can also deploy it on your own server with Appdonia:
+
+[![Deploy on Appdonia](https://appdonia.com/images/badges/deploy-on-appdonia.svg)](https://appdonia.com/self-host/keydb)
+
 Multithreading Architecture
 ---------------------------
 

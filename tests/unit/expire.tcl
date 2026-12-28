@@ -426,6 +426,29 @@ start_server {tags {"expire"}} {
         assert {$ttl <= 100 && $ttl > 80}
     }
 
+    test {SET - use KEEPTTL option on a logically expired key keeps the new value} {
+        r flushall
+        assert_equal OK [r set foo old PXAT 1]
+        assert_equal OK [r set foo new KEEPTTL]
+        assert_equal new [r get foo]
+        assert_equal 1 [r exists foo]
+        assert_equal -1 [r ttl foo]
+        assert_equal -1 [r pttl foo]
+        assert_equal string [r type foo]
+    }
+
+    test {SET - use KEEPTTL option right after a key expires keeps the new value} {
+        r flushall
+        r set foo old PX 1
+        after 10
+        assert_equal OK [r set foo new KEEPTTL]
+        assert_equal new [r get foo]
+        assert_equal -1 [r pttl foo]
+        assert_equal OK [r set foo new2 KEEPTTL]
+        assert_equal new2 [r get foo]
+        assert_equal -1 [r pttl foo]
+    }
+
     test {Roundtrip for subkey expires works} {
         r flushall
         r sadd testkey foo bar baz

@@ -101,6 +101,12 @@ void setGenericCommand(client *c, int flags, robj *key, robj *val, robj *expire,
         }
     }
 
+    /* KEEPTTL must not move an already dead expire onto the new value: a key
+     * whose expire time has passed no longer exists, so reclaim it first and
+     * let the new value be stored without a TTL, as NX/XX already do. */
+    if (flags & OBJ_KEEPTTL)
+        expireIfNeeded(c->db,key);
+
     if ((flags & OBJ_SET_NX && lookupKeyWrite(c->db,key) != NULL) ||
         (flags & OBJ_SET_XX && lookupKeyWrite(c->db,key) == NULL))
     {

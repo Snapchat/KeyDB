@@ -114,6 +114,7 @@ void decodeTimeoutKey(unsigned char *buf, uint64_t *toptr, client **cptr) {
  * if its timeout is zero (block forever). */
 void addClientToTimeoutTable(client *c) {
     if (c->bpop.timeout == 0) return;
+    serverAssert(GlobalLocksAcquired());
     uint64_t timeout = c->bpop.timeout;
     unsigned char buf[CLIENT_ST_KEYLEN];
     encodeTimeoutKey(buf,timeout,c);
@@ -125,17 +126,40 @@ void addClientToTimeoutTable(client *c) {
  * different than timing out. */
 void removeClientFromTimeoutTable(client *c) {
     if (!(c->flags & CLIENT_IN_TO_TABLE)) return;
+    serverAssert(GlobalLocksAcquired());
     c->flags &= ~CLIENT_IN_TO_TABLE;
     uint64_t timeout = c->bpop.timeout;
     unsigned char buf[CLIENT_ST_KEYLEN];
     encodeTimeoutKey(buf,timeout,c);
-    raxRemove(g_pserver->clients_timeout_table,buf,sizeof(buf),NULL);
+    if (!raxRemove(g_pserver->clients_timeout_table,buf,sizeof(buf),NULL)) {
+        /* Defensive fallback: if c->bpop.timeout ever diverged from the key
+         * stored in clients_timeout_table, scan and purge every entry for c
+         * so a freed client* can never survive in the radix tree. */
+        serverLog(LL_WARNING,
+            "Client %llu (%p) had CLIENT_IN_TO_TABLE set but entry for "
+            "timeout=%llu was missing; scanning clients_timeout_table.",
+            (unsigned long long)c->id, (void*)c, (unsigned long long)timeout);
+        raxIterator ri;
+        raxStart(&ri,g_pserver->clients_timeout_table);
+        raxSeek(&ri,"^",NULL,0);
+        while (raxNext(&ri)) {
+            uint64_t entry_timeout;
+            client *entry_c;
+            decodeTimeoutKey(ri.key,&entry_timeout,&entry_c);
+            if (entry_c == c) {
+                raxRemove(g_pserver->clients_timeout_table,ri.key,ri.key_len,NULL);
+                raxSeek(&ri,"^",NULL,0);
+            }
+        }
+        raxStop(&ri);
+    }
 }
 
 /* This function is called in beforeSleep() in order to unblock clients
  * that are waiting in blocking operations with a timeout set. */
 void handleBlockedClientsTimeout(void) {
     if (raxSize(g_pserver->clients_timeout_table) == 0) return;
+    serverAssert(GlobalLocksAcquired());
     uint64_t now = mstime();
     raxIterator ri;
     raxStart(&ri,g_pserver->clients_timeout_table);
@@ -146,10 +170,17 @@ void handleBlockedClientsTimeout(void) {
         client *c;
         decodeTimeoutKey(ri.key,&timeout,&c);
         if (timeout >= now) break; /* All the timeouts are in the future. */
-        std::unique_lock<fastlock> lock(c->lock);
-        c->flags &= ~CLIENT_IN_TO_TABLE;
-        checkBlockedClientTimeout(c,now);
+        /* Remove the entry from clients_timeout_table BEFORE acquiring c->lock
+         * or calling checkBlockedClientTimeout() (whose callbacks may mutate
+         * clients_timeout_table and invalidate ri.key). Global lock is held. */
         raxRemove(g_pserver->clients_timeout_table,ri.key,ri.key_len,NULL);
+        {
+            std::unique_lock<fastlock> lock(c->lock);
+            if (c->bpop.timeout == (mstime_t)timeout || !(c->flags & CLIENT_BLOCKED)) {
+                c->flags &= ~CLIENT_IN_TO_TABLE;
+            }
+            checkBlockedClientTimeout(c,now);
+        }
         raxSeek(&ri,"^",NULL,0);
     }
     raxStop(&ri);

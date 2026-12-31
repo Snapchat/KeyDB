@@ -1663,6 +1663,11 @@ bool freeClient(client *c) {
         serverAssert(c->btype != BLOCKED_ASYNC);
         unblockClient(c);
     }
+    /* Defensive invariant: never destroy c->lock / delete c while c is still
+     * referenced in g_pserver->clients_timeout_table.  g_lock (asserted on
+     * entry for real clients) and c->lock (ulock) are already held here in
+     * canonical lock order (g_lock -> c->lock). */
+    removeClientFromTimeoutTable(c);
     dictRelease(c->bpop.keys);
 
     /* UNWATCH all the keys */

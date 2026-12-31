@@ -98,6 +98,11 @@ void blockClient(client *c, int btype) {
     c->btype = btype;
     if (btype == BLOCKED_ASYNC)
         c->casyncOpsPending++;
+    /* BLOCKED_ASYNC and BLOCKED_PAUSE never support replyToBlockedClientTimedOut():
+     * clear any stale c->bpop.timeout left over by an earlier blocking op so they
+     * can never be inserted into clients_timeout_table. */
+    if (btype == BLOCKED_ASYNC || btype == BLOCKED_PAUSE)
+        c->bpop.timeout = 0;
     g_pserver->blocked_clients++;
     g_pserver->blocked_clients_by_type[btype]++;
     addClientToTimeoutTable(c);
@@ -192,6 +197,15 @@ void queueClientForReprocessing(client *c) {
 void unblockClient(client *c) {
     serverAssert(GlobalLocksAcquired());
     serverAssert(c->lock.fOwnLock());
+    /* Remove from the timeout table BEFORE btype-specific cleanup and before
+     * clearing c->bpop.timeout.  unblockClientWaitingData() used to zero
+     * c->bpop.timeout before removeClientFromTimeoutTable() ran, so raxRemove()
+     * looked up [0][c] instead of [timeout][c], leaking [timeout][c] in
+     * g_pserver->clients_timeout_table and causing UAF/deadlock in
+     * handleBlockedClientsTimeout() once freeClient() deleted c. */
+    removeClientFromTimeoutTable(c);
+    c->bpop.timeout = 0;
+
     if (c->btype == BLOCKED_LIST ||
         c->btype == BLOCKED_ZSET ||
         c->btype == BLOCKED_STREAM) {
@@ -227,7 +241,6 @@ void unblockClient(client *c) {
     g_pserver->blocked_clients_by_type[c->btype]--;
     c->flags &= ~CLIENT_BLOCKED;
     c->btype = BLOCKED_NONE;
-    removeClientFromTimeoutTable(c);
     queueClientForReprocessing(c);
 }
 
@@ -734,7 +747,8 @@ void unblockClientWaitingData(client *c) {
         c->bpop.xread_group = NULL;
         c->bpop.xread_consumer = NULL;
     }
-    c->bpop.timeout = 0;
+    /* c->bpop.timeout is cleared by unblockClient() after
+     * removeClientFromTimeoutTable() so the radix-tree key still matches. */
 }
 
 static int getBlockedTypeByType(int type) {

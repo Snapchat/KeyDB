@@ -297,7 +297,7 @@ void resizeReplicationBacklog(long long newsize) {
             g_pserver->repl_backlog_histlen = g_pserver->master_repl_offset - earliest_off;
             long long earliest_idx = getReplIndexFromOffset(earliest_off);
 
-            if (g_pserver->repl_backlog_idx >= earliest_idx) {
+            if (g_pserver->repl_backlog_idx > earliest_idx || g_pserver->repl_backlog_histlen == 0) {
                 auto cbActiveBacklog = g_pserver->repl_backlog_idx - earliest_idx;
                 memcpy(backlog, g_pserver->repl_backlog + earliest_idx, cbActiveBacklog);
                 serverAssert(g_pserver->repl_backlog_histlen == cbActiveBacklog);
@@ -5771,7 +5771,7 @@ void trimReplicationBacklog() {
     serverAssert(g_pserver->repl_batch_offStart < 0);   // we shouldn't be in a batch
     if (g_pserver->repl_backlog_size <= g_pserver->repl_backlog_config_size)
         return; // We're already a good size
-    if (g_pserver->repl_lowest_off > 0 && (g_pserver->master_repl_offset - g_pserver->repl_lowest_off + 1) > g_pserver->repl_backlog_config_size)
+    if (g_pserver->repl_lowest_off >= 0 && (g_pserver->master_repl_offset - g_pserver->repl_lowest_off + 1) > g_pserver->repl_backlog_config_size)
         return; // There is untransmitted data we can't truncate
     if (cserver.force_backlog_disk && g_pserver->repl_backlog == g_pserver->repl_backlog_disk)
         return; // We're already in the disk backlog and we're told to stay there

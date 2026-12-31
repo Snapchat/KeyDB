@@ -1337,19 +1337,34 @@ int rdbSaveRio(rio *rdb, const redisDbPersistentDataSnapshot **rgpdb, int *error
         if (rdbSaveType(rdb,RDB_OPCODE_SELECTDB) == -1) goto werr;
         if (rdbSaveLen(rdb,j) == -1) goto werr;
 
-        /* Write the RESIZE DB opcode. */
+        /* Write the RESIZE DB opcode.  The expire count is only a hint for
+         * the loader (KeyDB ignores it entirely, Redis uses it to size its
+         * expires dict), so never let a possibly-corrupt counter ask another
+         * implementation for more entries than the DB has keys at all. */
         uint64_t db_size, expires_size;
         db_size = db->size();
         expires_size = db->expireSize();
+        if (expires_size > db_size)
+            expires_size = db_size;
         if (rdbSaveType(rdb,RDB_OPCODE_RESIZEDB) == -1) goto werr;
         if (rdbSaveLen(rdb,db_size) == -1) goto werr;
         if (rdbSaveLen(rdb,expires_size) == -1) goto werr;
         
         /* Iterate this DB writing every entry */
         size_t ckeysExpired = 0;
+        size_t ckeysExpiredInvalid = 0;
         bool fSavedAll = db->iterate_threadsafe([&](const char *keystr, robj_roptr o)->bool {
-            if (o->FExpires())
+            if (o->FExpires()) {
                 ++ckeysExpired;
+                /* FExpires with no real expire time (or an empty expire entry)
+                 * is the fingerprint of the 6.3.4 KEYDB.MVCCRESTORE defect:
+                 * it must not be mistaken for a real TTL. */
+                if (!o->expire.FFat() &&
+                    (o->expire.when() <= 0 || o->expire.when() >= INVALID_EXPIRE))
+                {
+                    ++ckeysExpiredInvalid;
+                }
+            }
             
             if (!saveKey(rdb, rdbflags, &processed, keystr, o))
                 return false;
@@ -1369,7 +1384,19 @@ int rdbSaveRio(rio *rdb, const redisDbPersistentDataSnapshot **rgpdb, int *error
         });
         if (!fSavedAll)
             goto werr;
-        serverAssert(ckeysExpired == db->expireSize());
+        /* Never abort a snapshot because the bookkeeping counter drifted from
+         * the actual flags: the RDB data above is already written and correct.
+         * Report the drift instead, and ask the parent process to recompute
+         * (and heal) the counter - the child/thread cannot write the parent's
+         * memory. */
+        if (ckeysExpired != db->expireSize() || ckeysExpiredInvalid > 0) {
+            serverLog(LL_WARNING,
+                "DB %d: expired-keys counter mismatch while saving RDB: "
+                "counter=%zu actual=%zu invalid_flags=%zu. Continuing the save; "
+                "the counter will be recomputed by the server process.",
+                j, db->expireSize(), ckeysExpired, ckeysExpiredInvalid);
+            g_pserver->rdbThreadVars.fExpiresRepairPending = true;
+        }
     }
 
     /* If we are storing the replication information on disk, persist
@@ -1592,7 +1619,9 @@ void *rdbSaveThread(void *vargs)
     }
     aeThreadOffline();
     g_pserver->rdbThreadVars.fDone = true;
-    return (retval == C_OK) ? (void*)0 : (void*)1;
+    if (retval != C_OK)
+        return (void*)1;
+    return g_pserver->rdbThreadVars.fExpiresRepairPending ? (void*)(intptr_t)RDB_CHILD_EXIT_EXPIRES_REPAIR : (void*)0;
 }
 
 int rdbSaveBackgroundFork(rdbSaveInfo *rsi) {
@@ -1615,7 +1644,8 @@ int rdbSaveBackgroundFork(rdbSaveInfo *rsi) {
         if (retval == C_OK) {
             sendChildCowInfo(CHILD_INFO_TYPE_RDB_COW_SIZE, "RDB");
         }
-        exitFromChild((retval == C_OK) ? 0 : 1);
+        exitFromChild((retval == C_OK) ?
+            (g_pserver->rdbThreadVars.fExpiresRepairPending ? RDB_CHILD_EXIT_EXPIRES_REPAIR : 0) : 1);
     } else {
         /* Parent */
         if (childpid == -1) {
@@ -1635,6 +1665,7 @@ int rdbSaveBackgroundFork(rdbSaveInfo *rsi) {
 
 int launchRdbSaveThread(pthread_t &child, rdbSaveInfo *rsi)
 {
+    g_pserver->rdbThreadVars.fExpiresRepairPending = false;
     if (cserver.fForkBgSave) {
         return rdbSaveBackgroundFork(rsi);
     } else
@@ -3490,6 +3521,12 @@ int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
         if (fTracking[idb])
             g_pserver->db[idb]->trackChanges(false);
     }
+    /* Make the expired-keys counters match the flags we just loaded.  This
+     * repairs keyspaces that were merged into (active-replica full sync) and
+     * protects against RDBs produced by a node already affected by the 6.3.4
+     * expire bookkeeping regressions. */
+    if (!rdbCheckMode && !(rdbflags & RDBFLAGS_AOF_PREAMBLE))
+        repairExpireCounters();
     if (empty_keys_skipped) {
         serverLog(LL_WARNING,
             "Done loading RDB, keys loaded: %lld, keys expired: %lld, empty keys skipped: %lld.",
@@ -3670,6 +3707,17 @@ void backgroundSaveDoneHandler(int exitcode, bool fCancelled) {
     /* Possibly there are slaves waiting for a BGSAVE in order to be served
      * (the first stage of SYNC is a bulk transfer of dump.rdb) */
     updateSlavesWaitingBgsave((!fCancelled && exitcode == 0) ? C_OK : C_ERR, type);
+
+    /* The save itself succeeded, but the child/thread found the expired-keys
+     * counter out of sync with the actual FExpires flags (it cannot fix the
+     * parent's memory).  Heal it now, so INFO keyspace and the next save use
+     * accurate numbers. */
+    if (!fCancelled && g_pserver->rdbThreadVars.fExpiresRepairPending) {
+        serverLog(LL_WARNING,
+            "RDB save reported expired-keys counter drift; recomputing expire counters");
+        repairExpireCounters();
+        g_pserver->rdbThreadVars.fExpiresRepairPending = false;
+    }
 }
 
 void unblockChildThreadIfNecessary()
@@ -3768,7 +3816,9 @@ void *rdbSaveToSlavesSocketsThread(void *vargs)
     args->rsi.~rdbSaveInfo();
     zfree(args);
     g_pserver->rdbThreadVars.fDone = true;
-    return (retval == C_OK) ? (void*)0 : (void*)1;
+    if (retval != C_OK)
+        return (void*)1;
+    return g_pserver->rdbThreadVars.fExpiresRepairPending ? (void*)(intptr_t)RDB_CHILD_EXIT_EXPIRES_REPAIR : (void*)0;
 }
 
 /* Spawn an RDB child that writes the RDB to the sockets of the slaves
@@ -3782,6 +3832,7 @@ int rdbSaveToSlavesSockets(rdbSaveInfo *rsi) {
     rdbSaveSocketThreadArgs *args = nullptr;
 
     if (hasActiveChildProcessOrBGSave()) return C_ERR;
+    g_pserver->rdbThreadVars.fExpiresRepairPending = false;
 
     /* Even if the previous fork child exited, don't start a new one until we
      * drained the pipe. */
@@ -3856,7 +3907,8 @@ int rdbSaveToSlavesSockets(rdbSaveInfo *rsi) {
             * to read anything, just get the error when the pipe is closed. */
             dummy = read(args->safe_to_exit_pipe, pipefds, 1);
             UNUSED(dummy);
-            exitFromChild((retval == C_OK) ? 0 : 1);
+            exitFromChild((retval == C_OK) ?
+                (g_pserver->rdbThreadVars.fExpiresRepairPending ? RDB_CHILD_EXIT_EXPIRES_REPAIR : 0) : 1);
         } else {
             /* Parent */
             close(args->safe_to_exit_pipe);

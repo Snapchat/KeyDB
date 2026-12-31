@@ -2229,6 +2229,12 @@ void checkChildrenDone(void) {
         else
         {
             int exitcode = (int)reinterpret_cast<ptrdiff_t>(rval);
+            if (exitcode == RDB_CHILD_EXIT_EXPIRES_REPAIR) {
+                serverLog(LL_WARNING,
+                    "RDB save thread reported an expired-keys counter mismatch; scheduling repair");
+                g_pserver->rdbThreadVars.fExpiresRepairPending = true;
+                exitcode = 0;
+            }
             backgroundSaveDoneHandler(exitcode,g_pserver->rdbThreadVars.fRdbThreadCancel);
             g_pserver->rdbThreadVars.fRdbThreadCancel = false;
             g_pserver->rdbThreadVars.fDone = false;
@@ -2249,6 +2255,16 @@ void checkChildrenDone(void) {
         if (exitcode == SERVER_CHILD_NOERROR_RETVAL) {
             bysignal = SIGUSR1;
             exitcode = 1;
+        }
+
+        if (exitcode == RDB_CHILD_EXIT_EXPIRES_REPAIR && g_pserver->child_type == CHILD_TYPE_RDB) {
+            /* Successful save, but the RDB child saw the expired-keys counter
+             * drift from the real flags; the parent will repair it after the
+             * child state is reset. */
+            serverLog(LL_WARNING,
+                "RDB save child reported an expired-keys counter mismatch; scheduling repair");
+            g_pserver->rdbThreadVars.fExpiresRepairPending = true;
+            exitcode = 0;
         }
 
         if (pid == -1) {

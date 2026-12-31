@@ -391,6 +391,12 @@ inline bool operator!=(const void *p, const robj_sharedptr &rhs)
  * special code. */
 #define SERVER_CHILD_NOERROR_RETVAL    255
 
+/* A successful RDB saving child exits with this status instead of 0 when it
+ * found the per-database expired-keys counter out of sync with the actual
+ * FExpires flags.  The RDB itself is written completely and correctly; the
+ * parent must treat the save as successful and recompute the counter. */
+#define RDB_CHILD_EXIT_EXPIRES_REPAIR  3
+
 /* Reading copy-on-write info is sometimes expensive and may slow down child
  * processes that report it continuously. We measure the cost of obtaining it
  * and hold back additional reading based on this factor. */
@@ -1224,6 +1230,8 @@ public:
 
 protected:
     uint64_t m_mvccCheckpoint = 0;
+    /* Only the counter-repair path written by the server process needs this. */
+    void setExpireSize(size_t numexpires) { m_numexpires = numexpires; }
 
 private:
     static void serializeAndStoreChange(StorageCache *storage, redisDbPersistentData *db, const char *key, bool fUpdate);
@@ -1377,6 +1385,7 @@ struct redisDb : public redisDbPersistentDataSnapshot
     using redisDbPersistentData::bulkDirectStorageInsert;
 
 public:
+    size_t recountExpires(size_t *pcBogus = nullptr);
     const redisDbPersistentDataSnapshot *createSnapshot(uint64_t mvccCheckpoint, bool fOptional) {
         auto psnapshot = redisDbPersistentData::createSnapshot(mvccCheckpoint, fOptional);
         if (psnapshot != nullptr)
@@ -2463,6 +2472,10 @@ struct redisServer {
     {
         std::atomic<bool> fRdbThreadCancel {false};
         std::atomic<bool> fDone {false};
+        /* Set by rdbSaveRio() when expire bookkeeping drifted; in the fork
+         * child this is reported to the parent through the exit status, in
+         * thread mode the flag itself is shared with the parent. */
+        std::atomic<bool> fExpiresRepairPending {false};
         int tmpfileNum = 0;
         pthread_t rdb_child_thread;
         int fRdbThreadActive = false;
@@ -3511,6 +3524,7 @@ void initConfigValues();
 /* db.c -- Keyspace access API */
 class AeLocker;
 int removeExpire(redisDb *db, robj *key);
+void repairExpireCounters(void);
 int removeSubkeyExpire(redisDb *db, robj *key, robj *subkey);
 void propagateExpire(redisDb *db, robj *key, int lazy);
 void propagateSubkeyExpire(redisDb *db, int type, robj *key, robj *subkey);

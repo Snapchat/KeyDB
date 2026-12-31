@@ -1815,6 +1815,72 @@ void swapdbCommand(client *c) {
 /*-----------------------------------------------------------------------------
  * Expires API
  *----------------------------------------------------------------------------*/
+/* Recompute m_numexpires from the actual FExpires flags of the keyspace.
+ *
+ * 6.3.4 keeps the number of keys with a TTL in a manual counter instead of a
+ * separate expires dictionary.  A few code paths (notably the snapshot
+ * restore after a failed full sync) could leave the counter out of sync with
+ * the flags; KEYDB.MVCCRESTORE with the "no expire" sentinel could also mark
+ * plain keys as expiring, leaving an FExpires flag that points at an empty
+ * expire entry.  Such flags are cleared here, so the counter and the flags
+ * agree again and INFO keyspace/rdbSaveRio see the truth.
+ *
+ * Must be called with the global lock held (rdbLoadRio calls it during
+ * single-threaded startup/loading, which is equally safe). */
+size_t redisDb::recountExpires(size_t *pcBogus)
+{
+    size_t cExpires = 0;
+    size_t cBogus = 0;
+
+    iterate_threadsafe([&](const char *keystr, robj_roptr o) -> bool {
+        if (!o->FExpires())
+            return true;
+
+        bool fValid;
+        if (o->expire.FFat()) {
+            /* Fat entries carry sub-key TTLs; the primary key TTL is optional. */
+            fValid = !o->expire.pfatentry()->FEmpty();
+        } else {
+            long long when = o->expire.when();
+            fValid = (when > 0 && when < INVALID_EXPIRE);
+        }
+
+        if (fValid) {
+            ++cExpires;
+        } else {
+            ++cBogus;
+            robj *obj = o.unsafe_robjcast();
+            if (obj->getrefcount(std::memory_order_relaxed) != OBJ_SHARED_REFCOUNT)
+                obj->SetFExpires(false);
+        }
+        return true;
+    });
+
+    setExpireSize(cExpires);
+    if (pcBogus != nullptr)
+        *pcBogus = cBogus;
+    return cExpires;
+}
+
+void repairExpireCounters(void)
+{
+    for (int idb = 0; idb < cserver.dbnum; ++idb) {
+        redisDb *db = g_pserver->db[idb];
+        size_t cBefore = db->expireSize();
+        size_t cBogus = 0;
+        size_t cAfter = db->recountExpires(&cBogus);
+        if (cBogus > 0 || cBefore != cAfter) {
+            serverLog(LL_WARNING,
+                "DB %d: repaired expired-keys counter: before=%zu after=%zu, "
+                "bogus FExpires flags cleared=%zu",
+                idb, cBefore, cAfter, cBogus);
+        }
+        /* avg_ttl was a moving average over the broken counter, let it rebuild. */
+        db->avg_ttl = 0;
+        db->last_expire_set = mstime();
+    }
+}
+
 int removeExpire(redisDb *db, robj *key) {
     auto itr = db->find(key);
     return db->removeExpire(key, itr);

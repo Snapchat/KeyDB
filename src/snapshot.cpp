@@ -161,13 +161,20 @@ void redisDbPersistentData::restoreSnapshot(const redisDbPersistentDataSnapshot 
 {
     serverAssert(psnapshot->m_refCount == 1);
     serverAssert(m_spdbSnapshotHOLDER.get() == psnapshot);
-    
+
     m_pdbSnapshot = psnapshot;   // if it was deleted restore it
     size_t expectedSize = psnapshot->size();
+    // The expire counter belongs to the snapshot too: the live database was
+    // cleared/replaced while the snapshot lived, so its m_numexpires reflects
+    // the discarded contents.  Restore it before endSnapshot() releases the
+    // snapshot object.
+    size_t expectedExpires = psnapshot->m_numexpires;
     dictEmpty(m_pdict, nullptr);
     dictEmpty(m_pdictTombstone, nullptr);
     endSnapshot(psnapshot);
+    m_numexpires = expectedExpires;
     serverAssert(size() == expectedSize);
+    serverAssert(expireSize() <= size());
 }
 
 // This function is all about minimizing the amount of work done under global lock

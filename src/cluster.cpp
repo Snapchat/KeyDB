@@ -5234,9 +5234,15 @@ void mvccrestoreCommand(client *c) {
     }
     setMvccTstamp(obj, mvcc);
 
-    /* Create the key and set the TTL if any */
+    /* Create the key and set the TTL if any.
+     * INVALID_EXPIRE (LLONG_MAX) means "the key has no expire" on this wire
+     * format: replicationNotifyLoadedKey() sends it for keys without a TTL.
+     * Passing it to setExpire() would mark the key with FExpires and bump
+     * m_numexpires, leaving a bogus "expires" entry with no real TTL (and
+     * eventually desynchronising the counter from the actual FExpires flags,
+     * which aborts BGSAVE in rdbSaveRio). */
     if (dbMerge(c->db,szFromObj(key),obj,true)) {
-        if (expire >= 0) {
+        if (expire >= 0 && expire != INVALID_EXPIRE) {
             setExpire(c,c->db,key,nullptr,expire);
         }
         signalModifiedKey(c,c->db,key);

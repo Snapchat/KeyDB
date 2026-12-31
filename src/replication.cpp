@@ -315,11 +315,12 @@ void resizeReplicationBacklog(long long newsize) {
             g_pserver->repl_backlog = backlog;
             g_pserver->repl_backlog_idx = g_pserver->repl_backlog_histlen;
             if (g_pserver->repl_batch_idxStart >= 0) {
-                g_pserver->repl_batch_idxStart -= earliest_idx;
-                if (g_pserver->repl_batch_idxStart < 0)
-                    g_pserver->repl_batch_idxStart += g_pserver->repl_backlog_size;
+                /* The new buffer begins at earliest_off, nothing before it was kept */
+                g_pserver->repl_batch_offStart = std::max(g_pserver->repl_batch_offStart, earliest_off);
+                g_pserver->repl_batch_idxStart = g_pserver->repl_batch_offStart - earliest_off;
             }
             g_pserver->repl_backlog_start = earliest_off;
+            g_pserver->repl_backlog_off = earliest_off + 1;
         } else {
             if (g_pserver->repl_backlog != g_pserver->repl_backlog_disk)
                 zfree(g_pserver->repl_backlog);
@@ -331,6 +332,11 @@ void resizeReplicationBacklog(long long newsize) {
             /* Next byte we have is... the next since the buffer is empty. */
             g_pserver->repl_backlog_off = g_pserver->master_repl_offset+1;
             g_pserver->repl_backlog_start = g_pserver->master_repl_offset;
+            if (g_pserver->repl_batch_idxStart >= 0) {
+                /* What this batch has written so far is gone, restart it here */
+                g_pserver->repl_batch_offStart = g_pserver->master_repl_offset;
+                g_pserver->repl_batch_idxStart = 0;
+            }
         }
     }
     g_pserver->repl_backlog_size = newsize;
@@ -418,6 +424,7 @@ void feedReplicationBacklog(const void *ptr, size_t len) {
             } else if (!listening_replicas) {
                 // We need to update a few variables or later asserts will notice we dropped data
                 g_pserver->repl_batch_offStart = g_pserver->master_repl_offset + len;
+                g_pserver->repl_batch_idxStart = (g_pserver->repl_backlog_idx + (long long)len) % g_pserver->repl_backlog_size;
                 g_pserver->repl_lowest_off = -1;
                 if (!repl_backlog_lock.owns_lock())
                     repl_backlog_lock.lock();   // we need to acquire the lock if we'll be overwriting data that writeToClient may be reading

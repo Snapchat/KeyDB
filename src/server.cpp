@@ -7078,6 +7078,22 @@ void loadDataFromDisk(void) {
                 g_pserver->master_repl_offset = rsi.repl_offset;
                 if (g_pserver->repl_batch_offStart >= 0)
                     g_pserver->repl_batch_offStart = g_pserver->master_repl_offset;
+
+                /* An active replica has a history of its own, and its replicas
+                 * reconnect as soon as the loading is over, often before our
+                 * own PSYNC creates the backlog. Create it right here: without
+                 * it a replica asking for exactly the next byte gets a full
+                 * resync, and our writes are not counted in the offset.
+                 *
+                 * The RDB may be older than what we had already sent (a crash
+                 * after the last save). So the old ID is kept only as the
+                 * secondary one, valid up to the loaded offset: a replica that
+                 * is ahead of the RDB is refused even when new writes have
+                 * moved our offset past its own. */
+                if (g_pserver->fActiveReplica && g_pserver->repl_backlog == NULL) {
+                    shiftReplicationId();
+                    runAndPropogateToReplicas(createReplicationBacklog);
+                }
             }
             updateActiveReplicaMastersFromRsi(&rsi);
             if (!g_pserver->fActiveReplica && listLength(g_pserver->masters)) {

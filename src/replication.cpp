@@ -3061,8 +3061,11 @@ void readSyncBulkPayload(connection *conn) {
         if (g_pserver->repl_batch_offStart >= 0)
             g_pserver->repl_batch_offStart = g_pserver->master_repl_offset;
         saveMasterStatusToStorage(false);
+        clearReplicationId2();
     }
-    clearReplicationId2();
+    /* An active replica keeps its own history: the loaded keys went to the
+     * backlog like any other write, so a replica that has not returned yet may
+     * still continue with our previous ID. See replicationNotifyLoadedKey(). */
 
     /* Let's create the replication backlog if needed. Slaves need to
      * accumulate the backlog regardless of the fact they have sub-slaves
@@ -3340,12 +3343,12 @@ int slaveTryPartialResynchronization(redisMaster *mi, connection *conn, int read
                 /* Master ID changed. */
                 serverLog(LL_WARNING,"Master replication ID changed to %s",sznew);
 
-                /* Set the old ID as our ID2, up to the current offset+1. */
-                memcpy(g_pserver->replid2,mi->cached_master->replid,
-                    sizeof(g_pserver->replid2));
-                g_pserver->second_replid_offset = g_pserver->master_repl_offset+1;
-
                 if (!g_pserver->fActiveReplica) {
+                    /* Set the old ID as our ID2, up to the current offset+1. */
+                    memcpy(g_pserver->replid2,mi->cached_master->replid,
+                        sizeof(g_pserver->replid2));
+                    g_pserver->second_replid_offset = g_pserver->master_repl_offset+1;
+
                     /* Update the cached master ID and our own primary ID to the
                      * new one. */
                     memcpy(g_pserver->replid,sznew,sizeof(g_pserver->replid));
@@ -3353,6 +3356,13 @@ int slaveTryPartialResynchronization(redisMaster *mi, connection *conn, int read
 
                     /* Disconnect all the replicas: they need to be notified. */
                     disconnectSlaves();
+                } else {
+                    /* An active replica has its own ID and offset, unrelated to
+                     * those of the master: leave them alone, but remember the
+                     * new ID of the master for the next PSYNC. master_replid is
+                     * what goes to the RDB: it is needed after our own restart. */
+                    memcpy(mi->cached_master->replid,sznew,sizeof(mi->cached_master->replid));
+                    memcpy(mi->master_replid,sznew,sizeof(mi->master_replid));
                 }
             }
         }
@@ -5574,8 +5584,15 @@ static void propagateMasterStaleKeys()
 }
 
 void replicationNotifyLoadedKey(redisDb *db, robj_roptr key, robj_roptr val, long long expire) {
-    if (!g_pserver->fActiveReplica || listLength(g_pserver->slaves) == 0)
+    if (!g_pserver->fActiveReplica)
         return;
+    if (listLength(g_pserver->slaves) == 0) {
+        /* The key does not get into the backlog. A replica continuing with our
+         * previous ID would never hear about it, so that ID ends here. */
+        if (g_pserver->second_replid_offset != -1)
+            clearReplicationId2();
+        return;
+    }
 
     // Send a digest over to the replicas
     rio r;

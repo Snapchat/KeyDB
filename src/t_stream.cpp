@@ -1410,6 +1410,9 @@ void streamPropagateXCLAIM(client *c, robj *key, streamCG *group, robj *groupnam
  *  XGROUP SETID <key> <groupname> <id>
  */
 void streamPropagateGroupID(client *c, robj *key, streamCG *group, robj *groupname) {
+    if (FInReplicaReplay())
+        return;
+
     robj *argv[5];
     argv[0] = shared.xgroup;
     argv[1] = shared.setid;
@@ -1432,6 +1435,9 @@ void streamPropagateGroupID(client *c, robj *key, streamCG *group, robj *groupna
  *  XGROUP CREATECONSUMER <key> <groupname> <consumername>
  */
 void streamPropagateConsumerCreation(client *c, robj *key, robj *groupname, sds consumername) {
+    if (FInReplicaReplay())
+        return;
+
     robj *argv[5];
     argv[0] = shared.xgroup;
     argv[1] = shared.createconsumer;

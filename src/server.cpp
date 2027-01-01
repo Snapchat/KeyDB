@@ -5121,7 +5121,7 @@ int processCommand(client *c, int callFlags) {
         if (c->cmd->flags & (CMD_MODULE | CMD_ADMIN))
             flushReplBacklogToClients();
         
-        if (listLength(g_pserver->ready_keys))
+        if (listLength(g_pserver->ready_keys) && !FInReplicaReplay())
             handleClientsBlockedOnKeys();
     }
 

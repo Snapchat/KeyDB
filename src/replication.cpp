@@ -5371,6 +5371,51 @@ struct RemoteMasterState
 
 static std::unordered_map<std::string, RemoteMasterState> g_mapremote;
 
+/* The newest write we have from every origin: "uuid:mvcc;uuid:mvcc;...". In a
+ * mesh a write comes directly and through the other nodes, and replicaReplayCommand()
+ * drops what is not newer than the mark. After a restart the masters go on from
+ * the offsets in the RDB, so the marks of the same moment must be there as well.
+ *
+ * Our own UUID is among them: it is new after every start, and our earlier
+ * writes that come back to us would look like those of another node. */
+std::string replicationReplayMarks()
+{
+    static const size_t MAX_MARKS = 64; // every restart of a node leaves an UUID behind
+    serverAssert(GlobalLocksAcquired());
+
+    std::vector<std::pair<uint64_t, std::string>> marks;
+    for (auto &pair : g_mapremote)
+        if (pair.second.mvcc != 0)
+            marks.emplace_back(pair.second.mvcc, pair.first);
+    std::sort(marks.rbegin(), marks.rend());
+    if (marks.size() > MAX_MARKS - 1)
+        marks.resize(MAX_MARKS - 1);
+    marks.emplace_back(getMvccTstamp(), std::string((const char*)cserver.uuid, UUID_BINARY_LEN));
+
+    std::string str;
+    for (auto &mark : marks) {
+        char uuid[37];
+        uuid_unparse((const unsigned char*)mark.second.data(), uuid);
+        str += std::string(uuid) + ":" + std::to_string(mark.first) + ";";
+    }
+    return str;
+}
+
+void replicationLoadReplayMarks(const char *marks)
+{
+    char uuid[37];
+    unsigned long long mvcc;
+    int len;
+
+    for (; sscanf(marks, "%36[0-9a-fA-F-]:%llu;%n", uuid, &mvcc, &len) == 2; marks += len) {
+        std::string binary(UUID_BINARY_LEN, '\0');
+        if (uuid_parse(uuid, (unsigned char*)&binary[0]) != 0)
+            break;
+        RemoteMasterState &state = g_mapremote[binary];
+        state.mvcc = std::max<uint64_t>(state.mvcc, mvcc);
+    }
+}
+
 void replicaReplayCommand(client *c)
 {
     if (s_pstate == nullptr)

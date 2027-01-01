@@ -1964,6 +1964,7 @@ public:
         mvccMinThreshold = other.mvccMinThreshold;
         vecmastersaveinfo = other.vecmastersaveinfo;
         master_repl_offset = other.master_repl_offset;
+        replay_marks = other.replay_marks;
         mi = other.mi;
     }
 
@@ -1976,6 +1977,7 @@ public:
         mvccMinThreshold = other.mvccMinThreshold;
         vecmastersaveinfo = other.vecmastersaveinfo;
         master_repl_offset = other.master_repl_offset;
+        replay_marks = other.replay_marks;
         mi = other.mi;
 
         return *this;
@@ -2000,6 +2002,7 @@ public:
 
     /* Used In Save */
     long long master_repl_offset;
+    std::string replay_marks;               /* See replicationReplayMarks(). */
 
     uint64_t mvccMinThreshold;
     std::vector<MasterSaveInfo> vecmastersaveinfo;
@@ -3924,6 +3927,8 @@ void updateActiveReplicaMastersFromRsi(rdbSaveInfo *rsi);
 
 /* MVCC */
 uint64_t getMvccTstamp();
+std::string replicationReplayMarks();
+void replicationLoadReplayMarks(const char *marks);
 void incrementMvccTstamp();
 
 #if __GNUC__ >= 7 && !defined(NO_DEPRECATE_FREE) && !defined(ALPINE)

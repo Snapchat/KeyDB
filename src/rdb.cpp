@@ -1231,6 +1231,7 @@ int rdbSaveInfoAuxFields(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
                     msi.selected_db);
             }
             if (rdbSaveAuxFieldStrStr(rdb, "repl-masters",val.get()) == -1) return -1;
+            if (rdbSaveAuxFieldStrStr(rdb, "repl-replay-marks", rsi->replay_marks.c_str()) == -1) return -1;
         }
     }
     if (rdbSaveAuxFieldStrInt(rdb,"aof-preamble",aof_preamble) == -1) return -1;
@@ -3256,6 +3257,10 @@ int rdbLoadRio(rio *rdb, int rdbflags, rdbSaveInfo *rsi) {
                             rsi->addMaster(msi);
                     }
                 }
+            } else if (!strcasecmp(szFromObj(auxkey),"repl-replay-marks")) {
+                /* Only with our own data: in a full copy they are those of the master. */
+                if (g_pserver->fActiveReplica && !(rdbflags & RDBFLAGS_REPLICATION))
+                    replicationLoadReplayMarks(szFromObj(auxval));
             } else if (!strcasecmp(szFromObj(auxkey),"repl-offset")) {
                 if (rsi) rsi->repl_offset = strtoll(szFromObj(auxval),NULL,10);
             } else if (!strcasecmp(szFromObj(auxkey),"lua")) {
@@ -4032,6 +4037,7 @@ rdbSaveInfo *rdbPopulateSaveInfo(rdbSaveInfo *rsi) {
             MasterSaveInfo msi(*mi);
             rsi->addMaster(msi);
         }
+        rsi->replay_marks = replicationReplayMarks();
     }
 
     /* If the instance is a master, we can populate the replication info
